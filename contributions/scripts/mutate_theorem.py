@@ -490,42 +490,18 @@ def lemma_card(constant: LeanConstant, written_as: str | None = None) -> dict[st
     return card
 
 
-def build_mutation(
+def mutate_proof(
     record: Mapping[str, Any],
+    *,
     occurrence: LemmaOccurrence,
     replacement: LeanConstant,
-    neighbor_filter: NeighborFilter,
-    *,
-    attempt: int,
-    global_seed: int,
-    derived: int,
-) -> dict[str, Any]:
-    """Mutation record with correct and mutated proof."""
+    rng: random.Random | None = None,
+) -> dict[str, str]:
+    """Apply one prepared substitution; selection/randomness belongs to the caller."""
     correct = require_string(record, "correct_proof")
-    incorrect = substitute(correct, occurrence.start, occurrence.end, replacement.name)
     return {
-        "src_hash": require_string(record, "src_hash"),
-        "error_type": ERROR_TYPE,
-        "occurrence_index": occurrence.occurrence_index,
-        "attempt_index": attempt,
-        "global_seed": global_seed,
-        "derived_seed": derived,
         "correct_proof": correct,
-        "incorrect_proof": incorrect,
-        "length_delta": len(incorrect) - len(correct),
-        "original_lemma": lemma_card(occurrence.lemma, occurrence.token),
-        "substitute_lemma": lemma_card(replacement),
-        "mutation_site": {
-            "line": occurrence.line,
-            "col_start": occurrence.col_start,
-            "col_end": occurrence.col_end,
-            "occurrence_index": occurrence.occurrence_index,
-            "start_char": occurrence.start,
-            "end_char": occurrence.end,
-        },
-        "neighbors_considered": list(neighbor_filter.considered),
-        "neighbors_after_filter": neighbor_filter.kept_names,
-        "neighbors_dropped": [list(item) for item in neighbor_filter.dropped],
+        "incorrect_proof": substitute(correct, occurrence.start, occurrence.end, replacement.name),
     }
 
 

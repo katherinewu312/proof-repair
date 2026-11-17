@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -69,3 +70,22 @@ def atomic_json(path: Path, value: Mapping[str, Any]) -> str:
     temporary.write_text(payload, encoding="utf-8")
     temporary.replace(path)
     return sha256_text(payload)
+
+
+class LockedJournal(JsonlJournal):
+    def __init__(self, path: Path, key: str) -> None:
+        super().__init__(path, key)
+        self._lock = threading.RLock()
+
+    def get(self, key: str) -> dict[str, Any] | None:
+        with self._lock:
+            return super().get(key)
+
+    def append(self, record: dict[str, Any]) -> None:
+        with self._lock:
+            super().append(record)
+
+
+def record_rejection(journal: JsonlJournal, key: str, phase: str, reason: str) -> None:
+    if journal.get(key) is None:
+        journal.append({"job_id": key, "phase": phase, "reason": reason})

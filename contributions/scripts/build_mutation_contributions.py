@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 from dataclasses import asdict
 import hashlib
 from importlib import metadata
@@ -14,12 +15,18 @@ import sys
 from typing import Any, Mapping, Sequence
 
 try:
-    from .april_formatter import format_april_record
+    from .april_formatter import format_april_record, null_theorem_fields, theorem_fields
     from .proof_annotator import (
         ANNOTATION_PROMPT_VERSION,
         ANNOTATION_SYSTEM_PROMPT,
         annotation_user_prompt,
         parse_annotation,
+        THEOREM_ANNOTATION_PROMPT_VERSION,
+        THEOREM_ANNOTATION_SYSTEM_PROMPT,
+        format_lean_errors,
+        theorem_annotation_user_prompt,
+        parse_theorem_annotation,
+        request_annotation,
     )
     from .lean_verifier import LeanInteractVerifier, VerifierPool, verify_parallel
     from .llm_client import (
@@ -32,6 +39,7 @@ try:
     )
     from .mutation_adapters import (
         DEFAULT_MUTATORS,
+        THEOREM_REPLACE,
         MUTATOR_DESCRIPTORS,
         build_adapter,
         manifest_metadata,
@@ -42,15 +50,22 @@ try:
         make_jobs,
         mutation_job_id,
     )
-    from .mutation_utils import JsonlJournal, atomic_json, atomic_jsonl, sha256_bytes, sha256_text
+    from .mutation_utils import JsonlJournal, LockedJournal, record_rejection, atomic_json, atomic_jsonl, sha256_bytes, sha256_text
+    from . import theorem_jobs
     from .proof_datasets import OpenAIMathDataset, default_openai_math_input
 except ImportError:  # Support direct execution from contributions/scripts.
-    from april_formatter import format_april_record
+    from april_formatter import format_april_record, null_theorem_fields, theorem_fields
     from proof_annotator import (
         ANNOTATION_PROMPT_VERSION,
         ANNOTATION_SYSTEM_PROMPT,
         annotation_user_prompt,
         parse_annotation,
+        THEOREM_ANNOTATION_PROMPT_VERSION,
+        THEOREM_ANNOTATION_SYSTEM_PROMPT,
+        format_lean_errors,
+        theorem_annotation_user_prompt,
+        parse_theorem_annotation,
+        request_annotation,
     )
     from lean_verifier import LeanInteractVerifier, VerifierPool, verify_parallel
     from llm_client import (
@@ -63,6 +78,7 @@ except ImportError:  # Support direct execution from contributions/scripts.
     )
     from mutation_adapters import (
         DEFAULT_MUTATORS,
+        THEOREM_REPLACE,
         MUTATOR_DESCRIPTORS,
         build_adapter,
         manifest_metadata,
@@ -73,16 +89,12 @@ except ImportError:  # Support direct execution from contributions/scripts.
         make_jobs,
         mutation_job_id,
     )
-    from mutation_utils import JsonlJournal, atomic_json, atomic_jsonl, sha256_bytes, sha256_text
+    from mutation_utils import JsonlJournal, LockedJournal, record_rejection, atomic_json, atomic_jsonl, sha256_bytes, sha256_text
+    import theorem_jobs
     from proof_datasets import OpenAIMathDataset, default_openai_math_input
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-
-
-def record_rejection(journal: JsonlJournal, key: str, phase: str, reason: str) -> None:
-    if journal.get(key) is None:
-        journal.append({"job_id": key, "phase": phase, "reason": reason})
 
 
 def endpoint_from_args(args: argparse.Namespace) -> str | None:
@@ -119,7 +131,7 @@ def expected_job_ids(rows: Sequence[Mapping[str, Any]], args: argparse.Namespace
 
 def ensure_run_config(args: argparse.Namespace, rows: Sequence[Mapping[str, Any]]) -> None:
     config = {
-        "protocol": "openai-math-generic-mutations-v2",
+        "protocol": "openai-math-generic-mutations-v3",
         "input": str(args.input),
         "input_sha256": sha256_bytes(args.input.read_bytes()),
         "selected_sources": sorted(str(row["src_hash"]) for row in rows),
@@ -140,13 +152,17 @@ def ensure_run_config(args: argparse.Namespace, rows: Sequence[Mapping[str, Any]
         "annotation_max_tokens": args.annotation_max_tokens,
         "annotation_retries": args.annotation_retries,
         "annotation_prompt_version": ANNOTATION_PROMPT_VERSION,
+        "theorem_annotation_prompt_version": THEOREM_ANNOTATION_PROMPT_VERSION,
+        "no_explain": args.no_explain,
+        "no_structured_output": args.no_structured_output,
+        "theorem_settings": theorem_jobs.settings(args) if THEOREM_REPLACE in args.mutators else None,
     }
     path = args.work_dir / "run_config.json"
     if path.is_file():
         if json.loads(path.read_text(encoding="utf-8")) != config:
             raise ValueError(f"work directory has incompatible settings: {path}; choose a new --work-dir")
         return
-    journal_names = ("baseline.jsonl", "generations.jsonl", "verifications.jsonl", "annotations.jsonl")
+    journal_names = ("baseline.jsonl", "generations.jsonl", "verifications.jsonl", "annotations.jsonl", "theorem_baseline.jsonl", "occurrences.jsonl", "neighbors.jsonl", "mutations.jsonl", "rejections.jsonl")
     if any((args.work_dir / name).exists() for name in journal_names):
         raise ValueError(f"journals exist without {path}; choose a new --work-dir")
     atomic_json(path, config)
@@ -273,7 +289,8 @@ def verification_phase(
     rejections: JsonlJournal,
 ) -> None:
     generated = sorted(
-        (record for record in generations.records.values() if record.get("status") == "generated"),
+        (record for record in generations.records.values()
+         if record.get("status") == "generated" and record.get("mutator_id") != THEOREM_REPLACE),
         key=lambda record: record["job_id"],
     )
     owner_by_hash: dict[str, str] = {}
@@ -320,6 +337,7 @@ def annotation_phase(
     annotations: JsonlJournal,
     rejections: JsonlJournal,
 ) -> None:
+    state = {"structured": hasattr(model, "complete_json") and not args.no_structured_output}
     for key, verified in sorted(verifications.records.items()):
         existing = annotations.get(key)
         if verified.get("status") != "accepted_failure" or (
@@ -329,20 +347,36 @@ def annotation_phase(
         generated = generations.get(key)
         assert generated is not None
         diagnostic = verified["diagnostic"]
-        user = annotation_user_prompt(
-            generated["pair"]["incorrect_proof"],
-            diagnostic["state_at_error"],
-            diagnostic["line_at_error"],
-            diagnostic["error"],
-        )
+        is_theorem = generated["error_type"] == "thme"
+        if is_theorem:
+            original, replacement = generated["original_lemma"], generated["substitute_lemma"]
+            system = THEOREM_ANNOTATION_SYSTEM_PROMPT
+            user = theorem_annotation_user_prompt(
+                mutated_code=generated["pair"]["incorrect_proof"],
+                errors_formatted=format_lean_errors(verified["errors"]),
+                goal_state=diagnostic["state_at_error"],
+                substitute_name=replacement["name"], substitute_statement=replacement["statement"],
+                original_name=original["name"], original_statement=original["statement"],
+                line=generated["mutation_site"]["line"],
+            )
+        else:
+            system = ANNOTATION_SYSTEM_PROMPT
+            user = annotation_user_prompt(
+                generated["pair"]["incorrect_proof"], diagnostic["state_at_error"],
+                diagnostic["line_at_error"], diagnostic["error"],
+            )
         raw_responses = list(existing.get("raw_responses", [])) if existing else []
         parsed: dict[str, str] | None = None
         parse_error = str(existing.get("reason", "")) if existing else ""
         while len(raw_responses) < args.annotation_retries + 1:
-            response = model.complete(messages(ANNOTATION_SYSTEM_PROMPT, user), args.annotation_max_tokens)
+            response = (
+                request_annotation(model, messages(system, user), args, state) if is_theorem
+                else model.complete(messages(system, user), args.annotation_max_tokens)
+            )
             raw_responses.append(response)
             try:
-                parsed = parse_annotation(response)
+                parsed = (parse_theorem_annotation(response, replacement["name"], original["name"])
+                          if is_theorem else parse_annotation(response))
                 break
             except ValueError as error:
                 parse_error = str(error)
@@ -365,6 +399,11 @@ def annotation_phase(
             "job_id": key,
             "status": "annotated",
             **parsed,
+            "prompt_version": THEOREM_ANNOTATION_PROMPT_VERSION if is_theorem else ANNOTATION_PROMPT_VERSION,
+            "system_prompt": system,
+            "user_prompt_sha256": sha256_text(user),
+            "response_sha256": sha256_text(raw_responses[-1]),
+            "structured_output": state["structured"] if is_theorem else False,
             "raw_responses": raw_responses,
         })
 
@@ -408,7 +447,7 @@ def export_outputs(
         if (
             generated.get("status") != "generated"
             or not verified or verified.get("status") != "accepted_failure"
-            or not annotated or annotated.get("status") != "annotated"
+            or (not args.no_explain and (not annotated or annotated.get("status") != "annotated"))
         ):
             continue
         original = originals.get(generated["src_hash"])
@@ -420,7 +459,11 @@ def export_outputs(
             generated["pair"],
             error_type=error_type,
             verification=verified,
-            annotation=annotated,
+            annotation=None if args.no_explain else annotated,
+            type_field_provider=(
+                (lambda original, pair: theorem_fields(generated))
+                if error_type == "thme" else null_theorem_fields
+            ),
         ))
         accepted_by_mutator[generated["mutator_id"]] += 1
     for values in outputs.values():
@@ -491,7 +534,7 @@ def export_outputs(
         "{error}",
     )
     manifest = {
-        "protocol": "openai-math-generic-mutations-v2",
+        "protocol": "openai-math-generic-mutations-v3",
         "input": str(args.input),
         "input_sha256": sha256_bytes(args.input.read_bytes()),
         "input_records": len(rows),
@@ -524,6 +567,9 @@ def export_outputs(
             "annotation_retries": args.annotation_retries,
         },
         "verification": {"workers": args.workers, "timeout_seconds": args.lean_timeout},
+        "theorem_jobs": getattr(args, "theorem_metadata", None),
+        "no_explain": args.no_explain,
+        "theorem_annotation_prompt_version": THEOREM_ANNOTATION_PROMPT_VERSION if THEOREM_REPLACE in args.mutators else None,
         "output_sha256": output_hashes,
         "counts": counts,
         "rejections_by_phase_and_reason": dict(sorted(rejection_counts.items())),
@@ -545,7 +591,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_MUTATORS,
     )
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--attempts-per-mutator", type=int, default=1)
+    parser.add_argument("--attempts-per-mutator", type=int, default=1,
+                        help="Attempts for line/tactic mutators; theorem jobs use occurrence policy and --retry-if-compiles")
     parser.add_argument("--limit", type=int, help="Pilot limit applied before verification or model calls")
     parser.add_argument("--theorem", action="append", default=[], help="Only process this theorem; repeatable")
     parser.add_argument("--workers", type=int, default=1, help="Concurrent Lean-Interact servers")
@@ -567,12 +614,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-tokens", type=int, default=2048)
     parser.add_argument("--annotation-max-tokens", type=int, default=512)
     parser.add_argument("--annotation-retries", type=int, default=2)
+    parser.add_argument("--no-explain", action="store_true", help="Export verified pairs with null explanation/fix fields")
+    parser.add_argument("--no-structured-output", action="store_true", help="Use plain completions for theorem annotations")
+    theorem_jobs.add_arguments(parser)
     return parser
 
 
 def validate_args(args: argparse.Namespace) -> None:
     if args.model is None:
         args.model = DEFAULT_HUGGINGFACE_MODEL if args.model_provider == "huggingface" else DEFAULT_OPENAI_MODEL
+    if THEOREM_REPLACE in args.mutators:
+        theorem_jobs.validate_args(args)
+    if args.annotation_retries < 0:
+        raise ValueError("--annotation-retries must be nonnegative")
     if args.attempts_per_mutator < 1:
         raise ValueError("--attempts-per-mutator must be at least 1")
     if args.workers < 1:
@@ -593,6 +647,8 @@ def run_pipeline(
     model: Any | None = None,
     verifier_pool: VerifierPool | None = None,
     adapters: Sequence[MutationAdapter] | None = None,
+    session_factory: Any | None = None,
+    retriever: Any | None = None,
 ) -> dict[str, Any]:
     validate_args(args)
     args.input = args.input.resolve()
@@ -600,7 +656,11 @@ def run_pipeline(
     args.output_dir = args.output_dir.resolve()
     args.work_dir = args.work_dir.resolve()
     rows = OpenAIMathDataset(args.input).load(limit=args.limit, theorems=args.theorem)
-    using_real_verifier = verifier_pool is None
+    generic_args = copy.copy(args)
+    generic_args.mutators = tuple(name for name in args.mutators if name != THEOREM_REPLACE)
+    using_real_verifier = (bool(generic_args.mutators) and verifier_pool is None) or (
+        THEOREM_REPLACE in args.mutators and session_factory is None
+    )
     args.verified_project = verify_project_provenance(rows, args.project_dir) if using_real_verifier else None
     ensure_run_config(args, rows)
 
@@ -637,37 +697,46 @@ def run_pipeline(
             retries=args.api_retries,
         )
 
-    if using_real_verifier:
+    if generic_args.mutators and verifier_pool is None:
         verifier_pool = VerifierPool(lambda: LeanInteractVerifier(args.project_dir, args.lean_timeout))
-    assert verifier_pool is not None
-    baseline = JsonlJournal(args.work_dir / "baseline.jsonl", "src_hash")
-    generations = JsonlJournal(args.work_dir / "generations.jsonl", "job_id")
-    verifications = JsonlJournal(args.work_dir / "verifications.jsonl", "job_id")
-    annotations = JsonlJournal(args.work_dir / "annotations.jsonl", "job_id")
-    rejections = JsonlJournal(args.work_dir / "rejections.jsonl", "job_id")
+    baseline = LockedJournal(args.work_dir / "baseline.jsonl", "src_hash")
+    generations = LockedJournal(args.work_dir / "generations.jsonl", "job_id")
+    verifications = LockedJournal(args.work_dir / "verifications.jsonl", "job_id")
+    annotations = LockedJournal(args.work_dir / "annotations.jsonl", "job_id")
+    rejections = LockedJournal(args.work_dir / "rejections.jsonl", "job_id")
 
-    baseline_phase(rows, args, verifier_pool, baseline, rejections)
-    pending_ids = [key for key in expected_job_ids(rows, args) if generations.get(key) is None]
+    if generic_args.mutators:
+        baseline_phase(rows, args, verifier_pool, baseline, rejections)
+    if THEOREM_REPLACE in args.mutators:
+        theorem_baseline = (LockedJournal(args.work_dir / "theorem_baseline.jsonl", "src_hash")
+                            if generic_args.mutators else baseline)
+        args.theorem_metadata = theorem_jobs.run_jobs(
+            rows, args, baseline=theorem_baseline, generations=generations,
+            verifications=verifications, rejections=rejections,
+            session_factory=session_factory, retriever=retriever,
+        )
+    pending_ids = [key for key in expected_job_ids(rows, generic_args) if generations.get(key) is None]
     generation_pending = bool(pending_ids) and any(
         baseline.get(row["src_hash"]) and baseline.get(row["src_hash"])["status"] == "valid"
         for row in rows
     )
     if generation_pending:
         if adapters is None:
-            needs_model = any(MUTATOR_DESCRIPTORS[name]["requires_model"] for name in args.mutators)
+            needs_model = any(MUTATOR_DESCRIPTORS[name]["requires_model"] for name in generic_args.mutators)
             if needs_model:
                 model = model or make_model()
-            adapters = [build_adapter(name, model=model, max_tokens=args.max_tokens) for name in args.mutators]
-        elif tuple(adapter.mutator_id for adapter in adapters) != tuple(args.mutators):
+            adapters = [build_adapter(name, model=model, max_tokens=args.max_tokens) for name in generic_args.mutators]
+        elif tuple(adapter.mutator_id for adapter in adapters) != tuple(generic_args.mutators):
             raise ValueError("injected adapters must match --mutators in the same order")
-        generation_phase(rows, adapters, args, baseline, generations, rejections)
-    verification_phase(args, verifier_pool, generations, verifications, rejections)
+        generation_phase(rows, adapters, generic_args, baseline, generations, rejections)
+    if generic_args.mutators:
+        verification_phase(args, verifier_pool, generations, verifications, rejections)
     annotation_pending = any(
         verified.get("status") == "accepted_failure"
         and (annotations.get(key) is None or annotations.get(key).get("status") not in {"annotated", "rejected"})
         for key, verified in verifications.records.items()
     )
-    if annotation_pending:
+    if annotation_pending and not args.no_explain:
         model = model or make_model()
         annotation_phase(args, model, generations, verifications, annotations, rejections)
     return export_outputs(rows, args, generations, verifications, annotations, baseline, rejections)
