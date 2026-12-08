@@ -143,7 +143,7 @@ class LeanInteractVerifier:
         self._new_server = lambda: LeanServer(config)
         self.server = self._new_server()
 
-    def verify(self, source: str) -> Verification:
+    def verify(self, source: str, *, collect_state: bool = True) -> Verification:
         from lean_interact import FileCommand
 
         temporary: Path | None = None
@@ -161,6 +161,11 @@ class LeanInteractVerifier:
             if not hasattr(response, "messages"):
                 self.restart()
                 return Verification(False, infrastructure_error="invalid_repl_response")
+            if not collect_state:
+                result = compile_result_from_response(response, 0, source)
+                if result.errors:
+                    result = replace(result, state_at_error=MISSING_PROOF_STATE)
+                return Verification(not result.errors, result.diagnostic(), feedback_status="not_requested")
             result = collect_failure_feedback(
                 response,
                 lambda **options: self.server.run(FileCommand(path=str(temporary), **options),
@@ -172,6 +177,9 @@ class LeanInteractVerifier:
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
+
+    def verify_original(self, source: str) -> Verification:
+        return self.verify(source, collect_state=False)
 
     def restart(self) -> None:
         try:
@@ -193,6 +201,13 @@ class VerifierPool:
             verifier = self.factory()
             self.local.verifier = verifier
         return verifier.verify(source)
+
+    def verify_original(self, source: str) -> Verification:
+        verifier = getattr(self.local, "verifier", None)
+        if verifier is None:
+            verifier = self.factory()
+            self.local.verifier = verifier
+        return verifier.verify_original(source)
 
 
 def verify_parallel(

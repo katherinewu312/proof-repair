@@ -128,6 +128,10 @@ may run remotely without changing application code.
 
 ## Living decisions and caveats
 
+- Local model requests exceeding the pinned model context window must be
+  journaled as rejected attempts, including during annotation. Never truncate
+  source proofs silently or switch providers to handle oversized inputs.
+
 - **2026-10-27 — Model fidelity.** The paper names DeepSeek-V3-0324 for
   explanations/fix suggestions and uses DeepSeek for line and multi-line error
   generation. Paper-faithful runs require the exact

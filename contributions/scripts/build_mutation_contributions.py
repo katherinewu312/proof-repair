@@ -34,6 +34,7 @@ try:
         DEFAULT_OPENAI_MODEL,
         PAPER_MODEL,
         HuggingFaceLocalModel,
+        ModelContextExceeded,
         OpenAIModel,
         sanitize_endpoint,
     )
@@ -73,6 +74,7 @@ except ImportError:  # Support direct execution from contributions/scripts.
         DEFAULT_OPENAI_MODEL,
         PAPER_MODEL,
         HuggingFaceLocalModel,
+        ModelContextExceeded,
         OpenAIModel,
         sanitize_endpoint,
     )
@@ -216,7 +218,7 @@ def baseline_phase(
     rejections: JsonlJournal,
 ) -> None:
     jobs = [(row["src_hash"], row["correct_proof"]) for row in rows if journal.get(row["src_hash"]) is None]
-    for src_hash, result in verify_parallel(jobs, verifier.verify, args.workers):
+    for src_hash, result in verify_parallel(jobs, getattr(verifier, "verify_original", verifier.verify), args.workers):
         if result.infrastructure_error:
             journal.append({"src_hash": src_hash, "status": "rejected", "reason": result.infrastructure_error})
             record_rejection(rejections, "baseline:" + src_hash, "baseline", result.infrastructure_error)
@@ -380,10 +382,14 @@ def annotation_phase(
         parsed: dict[str, str] | None = None
         parse_error = str(existing.get("reason", "")) if existing else ""
         while len(raw_responses) < args.annotation_retries + 1:
-            response = (
-                request_annotation(model, messages(system, user), args, state) if is_theorem
-                else model.complete(messages(system, user), args.annotation_max_tokens)
-            )
+            try:
+                response = (
+                    request_annotation(model, messages(system, user), args, state) if is_theorem
+                    else model.complete(messages(system, user), args.annotation_max_tokens)
+                )
+            except ModelContextExceeded as error:
+                parse_error = str(error)
+                break
             raw_responses.append(response)
             try:
                 parsed = (parse_theorem_annotation(response, replacement["name"], original["name"])

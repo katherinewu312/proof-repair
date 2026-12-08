@@ -13,6 +13,17 @@ PAPER_MODEL = "deepseek-ai/DeepSeek-V3-0324"
 DEFAULT_OPENAI_ENDPOINT = "https://api.openai.com/v1"
 
 
+class ModelContextExceeded(ValueError):
+    """A source cannot fit in the selected model without truncation."""
+
+
+def check_context_window(input_tokens: int, output_tokens: int, limit: int | None) -> None:
+    if limit is not None and input_tokens + output_tokens > limit:
+        raise ModelContextExceeded(
+            f"model_context_exceeded: {input_tokens} input + {output_tokens} output tokens exceeds {limit}"
+        )
+
+
 def sanitize_endpoint(base_url: str | None) -> str:
     """Return endpoint provenance without credentials, queries, or fragments."""
     value = urlsplit(base_url or DEFAULT_OPENAI_ENDPOINT)
@@ -154,6 +165,7 @@ class HuggingFaceLocalModel:
         encoded = self.tokenizer(prompt, return_tensors="pt")
         encoded = {key: value.to(self.device) for key, value in encoded.items()}
         input_tokens = encoded["input_ids"].shape[-1]
+        check_context_window(input_tokens, max_tokens, getattr(self.model.config, "max_position_embeddings", None))
         with torch.inference_mode():
             generated = self.model.generate(
                 **encoded,

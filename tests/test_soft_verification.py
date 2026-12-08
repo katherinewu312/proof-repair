@@ -16,6 +16,12 @@ def response(error=True, state=None):
 
 
 class SoftVerificationTests(unittest.TestCase):
+    def test_oversized_model_input_is_not_truncated(self):
+        from contributions.scripts.llm_client import check_context_window, ModelContextExceeded
+        check_context_window(100, 20, 120)
+        with self.assertRaises(ModelContextExceeded):
+            check_context_window(100, 21, 120)
+
     def test_success_never_requests_feedback(self):
         run = Mock()
         result = collect_failure_feedback(response(False), run, Mock(), 0, 'by\n  rfl')
