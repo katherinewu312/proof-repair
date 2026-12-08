@@ -131,7 +131,8 @@ def expected_job_ids(rows: Sequence[Mapping[str, Any]], args: argparse.Namespace
 
 def ensure_run_config(args: argparse.Namespace, rows: Sequence[Mapping[str, Any]]) -> None:
     config = {
-        "protocol": "openai-math-generic-mutations-v3",
+        "protocol": "openai-math-soft-feedback-v4",
+        "proof_state_timeout": args.proof_state_timeout,
         "input": str(args.input),
         "input_sha256": sha256_bytes(args.input.read_bytes()),
         "selected_sources": sorted(str(row["src_hash"]) for row in rows),
@@ -216,6 +217,10 @@ def baseline_phase(
 ) -> None:
     jobs = [(row["src_hash"], row["correct_proof"]) for row in rows if journal.get(row["src_hash"]) is None]
     for src_hash, result in verify_parallel(jobs, verifier.verify, args.workers):
+        if result.infrastructure_error:
+            journal.append({"src_hash": src_hash, "status": "rejected", "reason": result.infrastructure_error})
+            record_rejection(rejections, "baseline:" + src_hash, "baseline", result.infrastructure_error)
+            continue
         if result.valid:
             journal.append({"src_hash": src_hash, "status": "valid"})
             continue
@@ -311,6 +316,10 @@ def verification_phase(
             continue
         jobs.append((key, record["pair"]["incorrect_proof"]))
     for key, result in verify_parallel(jobs, verifier.verify, args.workers):
+        if result.infrastructure_error:
+            verifications.append({"job_id": key, "status": "rejected", "reason": result.infrastructure_error})
+            record_rejection(rejections, key, "verification", result.infrastructure_error)
+            continue
         if result.valid:
             verifications.append({"job_id": key, "status": "rejected", "reason": "mutation_compiles"})
             record_rejection(rejections, key, "verification", "mutation_compiles")
@@ -322,6 +331,8 @@ def verification_phase(
                 "job_id": key,
                 "status": "accepted_failure",
                 "diagnostic": asdict(result.diagnostic),
+                "feedback_status": result.feedback_status,
+                "feedback_errors": list(result.feedback_errors),
             })
 
 
@@ -485,6 +496,20 @@ def export_outputs(
         "accepted_by_mutator": accepted_by_mutator,
         "accepted_by_error_type": {key: len(value) for key, value in outputs.items()},
     }
+    counts["missing_proof_states"] = sum(
+        record.get("status") == "accepted_failure" and
+        record.get("diagnostic", {}).get("state_at_error") == "Could not retrieve proof state."
+        for record in verifications.records.values()
+    )
+    counts["infrastructure_failures"] = sum(
+        record.get("reason") in {"TimeoutError", "BrokenPipeError", "ConnectionError", "ChildProcessError", "OSError", "invalid_repl_response", "timeout", "repl_crash", "baseline_timeout"}
+        for record in list(baseline.records.values()) + list(verifications.records.values())
+    )
+    counts["rejection_reasons"] = {}
+    for record in list(baseline.records.values()) + list(verifications.records.values()):
+        if record.get("status") == "rejected":
+            reason = record.get("reason", "unknown")
+            counts["rejection_reasons"][reason] = counts["rejection_reasons"].get(reason, 0) + 1
     counts["by_mutator"] = {}
     for mutator_id in args.mutators:
         generated_for_mutator = [
@@ -534,7 +559,8 @@ def export_outputs(
         "{error}",
     )
     manifest = {
-        "protocol": "openai-math-generic-mutations-v3",
+        "protocol": "openai-math-soft-feedback-v4",
+        "proof_state_timeout": args.proof_state_timeout,
         "input": str(args.input),
         "input_sha256": sha256_bytes(args.input.read_bytes()),
         "input_records": len(rows),
@@ -566,7 +592,9 @@ def export_outputs(
             "annotation_max_tokens": args.annotation_max_tokens,
             "annotation_retries": args.annotation_retries,
         },
-        "verification": {"workers": args.workers, "timeout_seconds": args.lean_timeout},
+        "verification": {"workers": args.workers, "timeout_seconds": args.lean_timeout,
+                         "proof_state_timeout_seconds": args.proof_state_timeout,
+                         "policy": "basic-compile-soft-feedback-v1"},
         "theorem_jobs": getattr(args, "theorem_metadata", None),
         "no_explain": args.no_explain,
         "theorem_annotation_prompt_version": THEOREM_ANNOTATION_PROMPT_VERSION if THEOREM_REPLACE in args.mutators else None,
@@ -596,6 +624,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--limit", type=int, help="Pilot limit applied before verification or model calls")
     parser.add_argument("--theorem", action="append", default=[], help="Only process this theorem; repeatable")
     parser.add_argument("--workers", type=int, default=1, help="Concurrent Lean-Interact servers")
+    parser.add_argument("--proof-state-timeout", type=float, default=60.0)
     parser.add_argument("--lean-timeout", type=float, default=120.0)
     parser.add_argument("--model-provider", choices=("openai", "huggingface"), default="openai")
     parser.add_argument("--model")
@@ -629,6 +658,8 @@ def validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--annotation-retries must be nonnegative")
     if args.attempts_per_mutator < 1:
         raise ValueError("--attempts-per-mutator must be at least 1")
+    if args.proof_state_timeout <= 0 or args.lean_timeout <= 0:
+        raise ValueError("verification timeouts must be positive")
     if args.workers < 1:
         raise ValueError("--workers must be at least 1")
     if args.limit is not None and args.limit < 1:
@@ -698,18 +729,20 @@ def run_pipeline(
         )
 
     if generic_args.mutators and verifier_pool is None:
-        verifier_pool = VerifierPool(lambda: LeanInteractVerifier(args.project_dir, args.lean_timeout))
+        verifier_pool = VerifierPool(lambda: LeanInteractVerifier(args.project_dir, args.lean_timeout, args.proof_state_timeout))
     baseline = LockedJournal(args.work_dir / "baseline.jsonl", "src_hash")
     generations = LockedJournal(args.work_dir / "generations.jsonl", "job_id")
     verifications = LockedJournal(args.work_dir / "verifications.jsonl", "job_id")
     annotations = LockedJournal(args.work_dir / "annotations.jsonl", "job_id")
     rejections = LockedJournal(args.work_dir / "rejections.jsonl", "job_id")
 
+    print("Phase: baseline verification", file=sys.stderr, flush=True)
     if generic_args.mutators:
         baseline_phase(rows, args, verifier_pool, baseline, rejections)
     if THEOREM_REPLACE in args.mutators:
         theorem_baseline = (LockedJournal(args.work_dir / "theorem_baseline.jsonl", "src_hash")
                             if generic_args.mutators else baseline)
+        print("Phase: theorem mutations", file=sys.stderr, flush=True)
         args.theorem_metadata = theorem_jobs.run_jobs(
             rows, args, baseline=theorem_baseline, generations=generations,
             verifications=verifications, rejections=rejections,
@@ -728,6 +761,7 @@ def run_pipeline(
             adapters = [build_adapter(name, model=model, max_tokens=args.max_tokens) for name in generic_args.mutators]
         elif tuple(adapter.mutator_id for adapter in adapters) != tuple(generic_args.mutators):
             raise ValueError("injected adapters must match --mutators in the same order")
+        print("Phase: mutation generation", file=sys.stderr, flush=True)
         generation_phase(rows, adapters, generic_args, baseline, generations, rejections)
     if generic_args.mutators:
         verification_phase(args, verifier_pool, generations, verifications, rejections)
@@ -738,6 +772,7 @@ def run_pipeline(
     )
     if annotation_pending and not args.no_explain:
         model = model or make_model()
+        print("Phase: explanations", file=sys.stderr, flush=True)
         annotation_phase(args, model, generations, verifications, annotations, rejections)
     return export_outputs(rows, args, generations, verifications, annotations, baseline, rejections)
 

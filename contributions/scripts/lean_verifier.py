@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import json
+import sys
 from pathlib import Path
 import tempfile
 import threading
@@ -23,6 +24,9 @@ class Diagnostic:
 class Verification:
     valid: bool
     diagnostic: Diagnostic | None = None
+    infrastructure_error: str | None = None
+    feedback_status: str | None = None
+    feedback_errors: tuple[str, ...] = ()
 
 
 def _position_tuple(position: Any) -> tuple[int, int]:
@@ -91,22 +95,53 @@ def state_from_response(response: Any, line: int, col: int) -> str | None:
     return None
 
 
+MISSING_PROOF_STATE = "Could not retrieve proof state."
+VERIFICATION_POLICY = "basic-compile-soft-feedback-v1"
+
+
+def collect_failure_feedback(initial: Any, run: Callable[..., Any], recover: Callable[[], None],
+                             line_offset: int, source: str) -> CompileResult:
+    """Retain confirmed compiler errors even when optional feedback fails."""
+    result = compile_result_from_response(initial, line_offset, source)
+    if not result.errors:
+        return result
+    attempts = []
+    for method, options in (("tactics_tree", {"infotree": "tactics"}),
+                            ("tactic_list", {"all_tactics": True})):
+        try:
+            response = run(**options)
+            first = result.first_error
+            state = state_from_response(response, first.line - line_offset, first.col)
+            if state:
+                return replace(result, state_at_error=state, feedback_status=method,
+                               feedback_errors=tuple(attempts))
+            attempts.append(method + ": no state")
+        except (TimeoutError, ConnectionError, BrokenPipeError, ChildProcessError, OSError, RuntimeError) as error:
+            attempts.append(method + ": " + type(error).__name__)
+            print(f"Proof-state {method} failed: {type(error).__name__}; trying fallback", file=sys.stderr, flush=True)
+            recover()
+    return replace(result, state_at_error=MISSING_PROOF_STATE, feedback_status="missing",
+                   feedback_errors=tuple(attempts))
+
+
 class LeanInteractVerifier:
     """One reusable Lean-Interact server tied to a Lean project."""
 
-    def __init__(self, project_dir: Path, timeout: float) -> None:
+    def __init__(self, project_dir: Path, timeout: float, proof_state_timeout: float = 60) -> None:
         try:
             from lean_interact import LeanREPLConfig, LeanServer, LocalProject
         except ImportError as error:
             raise RuntimeError("install lean-interact to verify mutations") from error
         self.timeout = timeout
+        self.proof_state_timeout = proof_state_timeout
         project = LocalProject(directory=project_dir.resolve(), auto_build=False)
         config = LeanREPLConfig(
             project=project,
             enable_parallel_elaboration=False,
             enable_incremental_optimization=False,
         )
-        self.server = LeanServer(config)
+        self._new_server = lambda: LeanServer(config)
+        self.server = self._new_server()
 
     def verify(self, source: str) -> Verification:
         from lean_interact import FileCommand
@@ -118,29 +153,31 @@ class LeanInteractVerifier:
             ) as handle:
                 handle.write(source)
                 temporary = Path(handle.name)
-            response = self.server.run(
-                FileCommand(path=str(temporary), all_tactics=True, root_goals=True, infotree="full"),
-                timeout=self.timeout,
+            try:
+                response = self.server.run(FileCommand(path=str(temporary)), timeout=self.timeout)
+            except (TimeoutError, ConnectionError, BrokenPipeError, ChildProcessError, OSError) as error:
+                self.restart()
+                return Verification(False, infrastructure_error=type(error).__name__)
+            if not hasattr(response, "messages"):
+                self.restart()
+                return Verification(False, infrastructure_error="invalid_repl_response")
+            result = collect_failure_feedback(
+                response,
+                lambda **options: self.server.run(FileCommand(path=str(temporary), **options),
+                                                   timeout=self.proof_state_timeout),
+                self.restart, 0, source,
             )
+            return Verification(not result.errors, result.diagnostic(), feedback_status=result.feedback_status,
+                                feedback_errors=result.feedback_errors)
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
-        if not hasattr(response, "messages"):
-            message = getattr(response, "message", response)
-            raise RuntimeError(f"Lean-Interact failed before elaboration: {message}")
-        errors = [message for message in (response.messages or []) if message.severity == "error"]
-        if not errors:
-            return Verification(valid=True)
-        errors.sort(key=lambda message: _position_tuple(message.start_pos))
-        first = errors[0]
-        line, col = _position_tuple(first.start_pos)
-        source_lines = source.splitlines()
-        line_text = source_lines[line - 1].strip() if 1 <= line <= len(source_lines) else ""
-        state = state_from_response(response, line, col)
-        diagnostic = None
-        if state:
-            diagnostic = Diagnostic(line, col, str(first.data).strip(), line_text, state)
-        return Verification(valid=False, diagnostic=diagnostic)
+
+    def restart(self) -> None:
+        try:
+            self.server.kill()
+        finally:
+            self.server = self._new_server()
 
 
 class VerifierPool:
@@ -164,14 +201,19 @@ def verify_parallel(
     workers: int,
 ) -> Iterable[tuple[str, Verification]]:
     materialized = list(jobs)
+    print(f"Verifying {len(materialized)} proofs ({workers} workers)", file=sys.stderr, flush=True)
     if workers == 1:
-        for key, source in materialized:
-            yield key, verify(source)
+        for index, (key, source) in enumerate(materialized, 1):
+            result = verify(source)
+            print(f"Verified {index}/{len(materialized)}: {key}", file=sys.stderr, flush=True)
+            yield key, result
         return
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = {executor.submit(verify, source): key for key, source in materialized}
-        for future in as_completed(futures):
-            yield futures[future], future.result()
+        for index, future in enumerate(as_completed(futures), 1):
+            result = future.result()
+            print(f"Verified {index}/{len(materialized)}: {futures[future]}", file=sys.stderr, flush=True)
+            yield futures[future], result
 
 
 # Environment sessions (theorem mutation).
@@ -208,6 +250,8 @@ class CompileResult:
     crashed: bool = False
     prefix_failed: bool = False
     detail: str | None = None
+    feedback_status: str | None = None
+    feedback_errors: tuple[str, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -417,8 +461,10 @@ class LeanEnvSession:
         *,
         prefix_timeout: float | None = None,
         restart_between_proofs: bool = True,
+        proof_state_timeout: float = 60,
         server_factory: Callable[[], Any] | None = None,
     ) -> None:
+        self.proof_state_timeout = proof_state_timeout
         self.project_dir = project_dir.resolve()
         self.timeout = timeout
         self.prefix_timeout = prefix_timeout if prefix_timeout is not None else 4 * timeout
@@ -516,7 +562,7 @@ class LeanEnvSession:
         except Exception as error:
             self.restart()
             return CompileResult(crashed=True, detail=_describe(error))
-        fields: dict[str, Any] = {"cmd": declaration, "all_tactics": True, "infotree": "full"}
+        fields: dict[str, Any] = {"cmd": declaration, "all_tactics": True}
         if env is not None:
             fields["env"] = env
         try:
@@ -530,7 +576,13 @@ class LeanEnvSession:
         if not hasattr(response, "messages"):
             self.restart()
             return CompileResult(crashed=True, detail=str(getattr(response, "message", response))[:300])
-        return compile_result_from_response(response, line_offset, full_source)
+        def feedback(**options: Any) -> Any:
+            fields = {"cmd": declaration, **options}
+            env = self._prefix_env(key, prefix)
+            if env is not None:
+                fields["env"] = env
+            return self._checked_run(self._command(**fields), self.proof_state_timeout)
+        return collect_failure_feedback(response, feedback, self.restart, line_offset, full_source)
 
     def compile_file(self, source: str) -> CompileResult:
         temporary: Path | None = None
@@ -540,7 +592,7 @@ class LeanEnvSession:
             ) as handle:
                 handle.write(source)
                 temporary = Path(handle.name)
-            request = self._file_command(path=str(temporary), all_tactics=True, root_goals=True, infotree="full")
+            request = self._file_command(path=str(temporary), all_tactics=True)
             try:
                 response = self._run(request, self.prefix_timeout)
             except TimeoutError:
@@ -549,13 +601,18 @@ class LeanEnvSession:
             except Exception as error:
                 self.restart()
                 return CompileResult(crashed=True, detail=_describe(error))
+            if not hasattr(response, "messages"):
+                self.restart()
+                return CompileResult(crashed=True, detail="invalid_repl_response")
+            return collect_failure_feedback(
+                response,
+                lambda **options: self._checked_run(self._file_command(path=str(temporary), **options),
+                                                    self.proof_state_timeout),
+                self.restart, 0, source,
+            )
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
-        if not hasattr(response, "messages"):
-            self.restart()
-            return CompileResult(crashed=True, detail=str(getattr(response, "message", response))[:300])
-        return compile_result_from_response(response, 0, source)
 
     def resolve(
         self, key: str, prefix: str, names: Sequence[str], *, inline: bool = False

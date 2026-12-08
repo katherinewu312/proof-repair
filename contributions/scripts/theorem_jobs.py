@@ -384,6 +384,8 @@ def verify_job(
         "errors": [asdict(error) for error in result.errors],
         "first_error": asdict(result.first_error),
         "diagnostic": asdict(diagnostic),
+        "feedback_status": result.feedback_status,
+        "feedback_errors": list(result.feedback_errors),
     }
 
 
@@ -562,7 +564,7 @@ def run_jobs(rows, args, *, baseline, generations, verifications, rejections,
     )
     if session_factory is None:
         def session_factory():
-            return LeanEnvSession(args.project_dir, args.lean_timeout, prefix_timeout=args.prefix_timeout)
+            return LeanEnvSession(args.project_dir, args.lean_timeout, prefix_timeout=args.prefix_timeout, proof_state_timeout=args.proof_state_timeout)
     if retriever is None:
         retriever = make_retriever(args, session_factory)
     retriever = CachedRetriever(retriever, journals.neighbors, query_strategy=args.query_strategy)
