@@ -59,6 +59,43 @@ class SoftVerificationTests(unittest.TestCase):
             pipeline.annotation_phase(args, model, generations, verifications, annotations, rejections)
             self.assertEqual(model.complete.call_count, 2)
 
+    def test_rollout_requires_every_category_and_uses_local_qwen(self):
+        from pathlib import Path
+        from contributions.scripts.run_mutation_rollout import pilot_passes, command, MUTATORS
+        counts = {"accepted_by_error_type": {k: 1 for k in ("lme", "mlme", "tme", "thme")}}
+        self.assertTrue(pilot_passes(counts))
+        counts["accepted_by_error_type"]["thme"] = 0
+        self.assertFalse(pilot_passes(counts))
+        args = NS(input=Path('input'), project_dir=Path('lean'), model_revision='pinned')
+        cmd = command(args, Path('work'), Path('output'), ['probe'])
+        self.assertTrue(all(mutator in cmd for mutator in MUTATORS))
+        self.assertEqual(cmd[cmd.index('--model-provider') + 1], 'huggingface')
+        self.assertEqual(cmd[cmd.index('--hf-revision') + 1], 'pinned')
+        self.assertEqual(cmd[cmd.index('--retriever') + 1], 'leanexplore')
+
+    def test_rollout_checks_export_integrity_and_duplicates(self):
+        import tempfile, json, hashlib
+        from pathlib import Path
+        from contributions.scripts.run_mutation_rollout import validate_outputs, CATEGORIES
+        from contributions.scripts.april_formatter import APRIL_FIELDS
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = {"counts": {"accepted_by_error_type": {}}, "output_sha256": {}}
+            for category in CATEGORIES:
+                row = dict.fromkeys(APRIL_FIELDS)
+                row.update(error_type=category, error='compiler error', state_at_error=MISSING_PROOF_STATE,
+                           explanation='bad type', fix_suggestion='fix the type', incorrect_proof=category)
+                path = root / (category + '.jsonl')
+                path.write_text(json.dumps(row) + '\n')
+                manifest['output_sha256'][category] = hashlib.sha256(path.read_bytes()).hexdigest()
+                manifest['counts']['accepted_by_error_type'][category] = 1
+            (root / 'manifest.json').write_text(json.dumps(manifest))
+            self.assertEqual(validate_outputs(root), manifest['counts'])
+            with (root / 'lme.jsonl').open('a') as f:
+                f.write('corruption')
+            with self.assertRaisesRegex(RuntimeError, 'hash mismatch'):
+                validate_outputs(root)
+
     def test_success_never_requests_feedback(self):
         run = Mock()
         result = collect_failure_feedback(response(False), run, Mock(), 0, 'by\n  rfl')
