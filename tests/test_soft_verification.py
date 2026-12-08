@@ -22,6 +22,43 @@ class SoftVerificationTests(unittest.TestCase):
         with self.assertRaises(ModelContextExceeded):
             check_context_window(100, 21, 120)
 
+    def test_failed_original_does_not_request_optional_feedback(self):
+        import sys
+        from unittest.mock import patch
+        from contributions.scripts.lean_verifier import LeanInteractVerifier
+        verifier = object.__new__(LeanInteractVerifier)
+        verifier.server = NS(run=Mock(return_value=response()))
+        verifier.timeout = 1
+        with patch.dict(sys.modules, {"lean_interact": NS(FileCommand=lambda **kw: kw)}):
+            result = verifier.verify_original("by\n  bad")
+        self.assertFalse(result.valid)
+        self.assertEqual(result.diagnostic.error, "type mismatch")
+        verifier.server.run.assert_called_once()
+        self.assertEqual(result.feedback_status, "not_requested")
+
+    def test_annotation_context_failure_continues_and_resumes(self):
+        import tempfile, json
+        from pathlib import Path
+        from contributions.scripts import build_mutation_contributions as pipeline
+        from contributions.scripts.mutation_utils import JsonlJournal
+        from contributions.scripts.llm_client import ModelContextExceeded
+        model = NS(complete=Mock(side_effect=[ModelContextExceeded("model_context_exceeded"),
+                          json.dumps({"explanation": "bad type", "fix_suggestion": "use the right type"})]))
+        args = NS(no_structured_output=False, annotation_retries=2, annotation_max_tokens=512)
+        with tempfile.TemporaryDirectory() as directory:
+            journals = [JsonlJournal(Path(directory) / (n + '.jsonl'), 'job_id')
+                        for n in ['generations', 'verifications', 'annotations', 'rejections']]
+            generations, verifications, annotations, rejections = journals
+            for key in ['first', 'second']:
+                generations.append({"job_id": key, "error_type": "lme", "pair": {"incorrect_proof": "bad"}})
+                verifications.append({"job_id": key, "status": "accepted_failure", "diagnostic": {
+                    "state_at_error": MISSING_PROOF_STATE, "line_at_error": "bad", "error": "type mismatch"}})
+            pipeline.annotation_phase(args, model, generations, verifications, annotations, rejections)
+            self.assertEqual(annotations.get('first')['status'], 'rejected')
+            self.assertEqual(annotations.get('second')['status'], 'annotated')
+            pipeline.annotation_phase(args, model, generations, verifications, annotations, rejections)
+            self.assertEqual(model.complete.call_count, 2)
+
     def test_success_never_requests_feedback(self):
         run = Mock()
         result = collect_failure_feedback(response(False), run, Mock(), 0, 'by\n  rfl')
