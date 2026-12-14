@@ -175,6 +175,17 @@ may run remotely without changing application code.
   Hugging Face. This requires no API key, is not paper-faithful, and must be
   recorded with provider `huggingface`, endpoint `local`, and its model/device
   provenance.
+- **2026-12-14 - Theorem explanation prompt.** The theorem explanation prompt
+  (`thm-json-repair-v1`) now uses the wording of the Appendix C.2 prompt
+  instead of `thm-reference-card-v1`. The old prompt described the two fields
+  of a JSON object in a dash list, without showing the JSON, and Qwen answered
+  with Markdown headings. The JSON example differs from Appendix C.2: keys and
+  values are in quotes, and the real lemma names replace `(incorrect_name)` and
+  `(correct_name)`.
+- **2026-12-14 - Backticks in fix suggestions.** The check that a theorem
+  `fix_suggestion` starts with `Replace X with Y` now ignores backticks, so
+  `` Replace `X` with `Y` `` also passes. Qwen often wrapped the names in
+  backticks.
 
 Update this section whenever new implementation facts, deviations, verifier
 constraints, or data-quality findings would help the next contributor avoid

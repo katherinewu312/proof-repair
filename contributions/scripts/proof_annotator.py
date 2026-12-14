@@ -63,13 +63,13 @@ def parse_annotation(response: str) -> dict[str, str]:
     return value
 
 
-THEOREM_ANNOTATION_PROMPT_VERSION = "thm-reference-card-v1"
+THEOREM_ANNOTATION_PROMPT_VERSION = "thm-json-repair-v1"
 THEOREM_ANNOTATION_SYSTEM_PROMPT = (
-    "You are an expert Lean 4 and Mathlib engineer. You are diagnosing a single\n"
-    "proof that fails to compile. You are given: the failing proof, Lean's error\n"
-    "message(s), the goal state where the failure occurs, and a reference card\n"
-    "naming the lemma that was intended and the lemma that was used instead,\n"
-    "with their full statements. Explain the failure precisely and concisely."
+    "You are a Lean 4 programmer diagnosing one failing proof.\n"
+    "You will see the incorrect proof, its state/error, and a cheatsheet of\n"
+    "metadata detailing the intended (correct) theorem versus the one that was\n"
+    "substituted (incorrect).\n"
+    "Use this metadata to explain the failure."
 )
 THEOREM_ANNOTATION_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -102,31 +102,32 @@ def theorem_annotation_user_prompt(
     original_statement: str | None,
     line: int,
 ) -> str:
-    return f'''FAILING PROOF:
-```lean
+    return f'''Explain why the proof fails by contrasting the incorrect vs intended
+theorem.
+Return ONLY one JSON object with exactly these two fields:
+{{
+"explanation": "1--3 sentences explaining the concrete reason the proof fails",
+"fix_suggestion": "Start with: {fix_prefix(substitute_name, original_name)}, and briefly say why that resolves the mismatch."
+}}
+No code blocks. No extra fields. Both fields must be non-empty.
+
+INCORRECT PROOF:
+```lean4
 {mutated_code}
 ```
 
-LEAN ERROR(S):
-{errors_formatted}
-
-GOAL STATE AT FAILURE:
+INFOVIEW STATE:
 {goal_state or "(unavailable)"}
 
-REFERENCE CARD:
-- Lemma used (incorrect): {substitute_name}
-  Statement: {substitute_statement or "(unavailable)"}
-- Lemma intended (correct): {original_name}
-  Statement: {original_statement or "(unavailable)"}
-- Location of the substitution: line {line}
+LEAN ERRORS:
+{errors_formatted}
 
-Return a JSON object with:
-- "explanation": 1 to 3 sentences giving the concrete reason the proof fails.
-  Compare the two lemma statements (hypotheses, conclusion shape, types,
-  direction of rewriting) and connect that to the error message and goal.
-- "fix_suggestion": one sentence that begins exactly with
-  "{fix_prefix(substitute_name, original_name)}" and then briefly says why
-  this resolves the mismatch. No code blocks.'''
+CHEATSHEET:
+incorrect_name: {substitute_name}
+incorrect_statement: {substitute_statement or "(unavailable)"}
+correct_name: {original_name}
+correct_statement: {original_statement or "(unavailable)"}
+substitution_line: {line}'''
 
 
 def parse_theorem_annotation(response: str, substitute_name: str, original_name: str) -> dict[str, str]:
@@ -135,7 +136,7 @@ def parse_theorem_annotation(response: str, substitute_name: str, original_name:
         if "```" in text:
             raise ValueError(f"annotation field {key} contains a code block")
     prefix = fix_prefix(substitute_name, original_name)
-    if not value["fix_suggestion"].startswith(prefix):
+    if not value["fix_suggestion"].replace("`", "").startswith(prefix):
         raise ValueError(f"fix_suggestion must begin with {prefix!r}")
     return value
 
