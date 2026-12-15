@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 from urllib.parse import urlsplit, urlunsplit
 
 
 DEFAULT_OPENAI_MODEL = "gpt-6-luna"
-DEFAULT_HUGGINGFACE_MODEL = "Qwen/Qwen2.5-Coder-1.5B-Instruct"
+DEFAULT_HUGGINGFACE_MODEL = "Qwen/Qwen2.5-Coder-7B-Instruct"
 PAPER_MODEL = "deepseek-ai/DeepSeek-V3-0324"
 DEFAULT_OPENAI_ENDPOINT = "https://api.openai.com/v1"
 
@@ -166,6 +167,7 @@ class HuggingFaceLocalModel:
         encoded = {key: value.to(self.device) for key, value in encoded.items()}
         input_tokens = encoded["input_ids"].shape[-1]
         check_context_window(input_tokens, max_tokens, getattr(self.model.config, "max_position_embeddings", None))
+        generation_started = time.perf_counter()
         with torch.inference_mode():
             generated = self.model.generate(
                 **encoded,
@@ -173,6 +175,11 @@ class HuggingFaceLocalModel:
                 do_sample=False,
                 pad_token_id=self.tokenizer.eos_token_id,
             )
+        self.last_generation_stats = {
+            "input_tokens": input_tokens,
+            "generated_tokens": int(generated.shape[-1] - input_tokens),
+            "generation_seconds": time.perf_counter() - generation_started,
+        }
         content = self.tokenizer.decode(
             generated[0, input_tokens:],
             skip_special_tokens=True,

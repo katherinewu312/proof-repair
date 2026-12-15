@@ -13,13 +13,16 @@ import time
 
 try:
     from .april_formatter import APRIL_FIELDS
+    from .llm_client import DEFAULT_HUGGINGFACE_MODEL
 except ImportError:
     from april_formatter import APRIL_FIELDS
+    from llm_client import DEFAULT_HUGGINGFACE_MODEL
 
 MUTATORS = ('line.single.v1', 'line.suffix.v1', 'tactic.replace.v1', 'theorem.replace.v1')
 CATEGORIES = ('lme', 'mlme', 'tme', 'thme')
-PILOT = ('OAI.Brennan.main_theorem', 'OAI.Release075.main', 'OAI.HyperbolicObstruction.main',
-         'OAI.Dixmier.current_main_theorem', 'OAI.AsymptoticallyMinimalLittlewood.main')
+PILOT = ('OAI.Dixmier.current_main_theorem', 'OAI.TorsionFreeZeroDivisors.main')
+PILOT_FALLBACK = 'OAI.Brennan.main_theorem'
+
 
 
 def pilot_passes(counts):
@@ -59,10 +62,13 @@ def command(args, work, output, theorems=()):
     cmd = [sys.executable, '-u', str(Path(__file__).with_name('build_mutation_contributions.py')),
            '--input', str(args.input), '--project-dir', str(args.project_dir),
            '--mutators', *MUTATORS, '--model-provider', 'huggingface',
-           '--model', 'Qwen/Qwen2.5-Coder-1.5B-Instruct', '--hf-device', 'cpu',
+           '--model', getattr(args, 'model', DEFAULT_HUGGINGFACE_MODEL),
+           '--hf-device', getattr(args, 'hf_device', 'cpu'), '--annotation-retries', '0',
            '--hf-revision', args.model_revision, '--workers', '4', '--seed', '0',
            '--lean-timeout', '600', '--proof-state-timeout', '60', '--retriever', 'leanexplore',
            '--work-dir', str(work), '--output-dir', str(output)]
+    if theorems:
+        cmd.extend(['--max-candidates-per-proof', '1'])
     for theorem in theorems:
         cmd.extend(['--theorem', theorem])
     return cmd
@@ -73,6 +79,8 @@ def main():
     parser.add_argument('--input', type=Path, required=True)
     parser.add_argument('--project-dir', type=Path, required=True)
     parser.add_argument('--model-revision', required=True)
+    parser.add_argument('--model', default=DEFAULT_HUGGINGFACE_MODEL)
+    parser.add_argument('--hf-device', choices=('cpu', 'cuda', 'mps', 'auto'), default='cpu')
     parser.add_argument('--run-root', type=Path, required=True)
     parser.add_argument('--output-root', type=Path, required=True)
     parser.add_argument('--pilot-work', type=Path)
@@ -96,7 +104,8 @@ def main():
     if args.wait_pid is None and previous.get('status') in {'running', 'waiting'}:
         args.wait_pid = previous.get('child_pid')
     status = {'commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
-              'model_revision': args.model_revision, 'controller_pid': os.getpid()}
+              'model_revision': args.model_revision, 'model': args.model,
+              'hf_device': args.hf_device, 'controller_pid': os.getpid()}
 
     def update(**values):
         status.update(values)
@@ -132,22 +141,26 @@ def main():
                     if fields[2] == 'Z' or fields[21] != original:
                         break
                     time.sleep(20)
-        work = args.pilot_work or args.run_root / 'pilot5'
-        output = args.pilot_output or args.output_root / 'pilot5'
+        work = args.pilot_work or args.run_root / 'pilot2'
+        output = args.pilot_output or args.output_root / 'pilot2'
         cmd = command(args, work, output, PILOT)
-        run_phase('pilot5', cmd)
+        run_phase('pilot2', cmd)
         counts = validate_outputs(output)
         if not pilot_passes(counts):
-            rows = [json.loads(line) for line in args.input.read_text().splitlines() if line.strip()]
-            candidates = sorted((r for r in rows if r['theorem'] not in PILOT and
-                                 r['proof_span']['end_line'] - r['proof_span']['start_line'] >= 5),
-                                key=lambda r: (len(r['correct_proof']), r['theorem']))
-            if len(candidates) < 5:
-                raise RuntimeError('Not enough multiline inputs for the ten-input pilot')
-            names = [*PILOT, *(r['theorem'] for r in candidates[:5])]
-            work, output = args.run_root / 'pilot10', args.output_root / 'pilot10'
+            # Expand only for generation/compilation misses, not broken annotations.
+            annotation_misses = any(
+                counts.get('by_mutator', {}).get(mutator, {}).get('annotation_rejected', 0)
+                for mutator, category in zip(MUTATORS, CATEGORIES)
+                if counts.get('accepted_by_error_type', {}).get(category, 0) == 0
+            )
+            if annotation_misses:
+                update(status='blocked', phase='pilot_gate', pilot_counts=counts,
+                       reason='Compact pilot has annotation failures; inspect them before expanding')
+                return 2
+            names = [*PILOT, PILOT_FALLBACK]
+            work, output = args.run_root / 'pilot3', args.output_root / 'pilot3'
             cmd = command(args, work, output, names)
-            run_phase('pilot10', cmd)
+            run_phase('pilot3', cmd)
             counts = validate_outputs(output)
         if not pilot_passes(counts):
             update(status='blocked', phase='pilot_gate', pilot_counts=counts,

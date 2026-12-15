@@ -128,6 +128,16 @@ may run remotely without changing application code.
 
 ## Living decisions and caveats
 
+- **2026-12-15 — Qwen 7B rollout.** Local mutation and annotation defaults use
+  `Qwen/Qwen2.5-Coder-7B-Instruct`, pinned by resolved revision for AWS runs.
+  Keep native context configuration; do not enable YaRN or quantization silently.
+  Benchmark one saved compiler-confirmed theorem failure on CPU and report its
+  timing before launching a pilot or full run; hardware choice is a user checkpoint.
+  The compact pilot uses Dixmier and TorsionFreeZeroDivisors, all four mutators,
+  at most one theorem occurrence per source, and zero redundant annotation retries.
+  The full run has no theorem-occurrence cap. Preserve `thm-json-repair-v1` and
+  the coworker's backtick-tolerant fix-prefix validation.
+
 - Local model requests exceeding the pinned model context window must be
   journaled as rejected attempts, including during annotation. Never truncate
   source proofs silently or switch providers to handle oversized inputs.
